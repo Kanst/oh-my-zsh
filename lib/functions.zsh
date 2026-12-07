@@ -93,15 +93,19 @@ function rebase {
   [[ -f "$rebase_root/mds/.agents/plugins/marketplace.json" ]] || return 0
 
   python3 - "$rebase_root/mds" <<'PY'
+import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 project = Path(sys.argv[1]).resolve()
 failed = False
 updated = 0
+receipt_name = ".mds-rebase.json"
 
 
 def read_json(*args):
@@ -120,58 +124,166 @@ def marketplace(sources, name):
     return matches[0]
 
 
+def snapshot(root):
+    files = {}
+    if not root.is_dir():
+        return files
+    for directory, children, names in os.walk(root, followlinks=False):
+        here = Path(directory)
+        children[:] = [name for name in children if name not in (".git", "__pycache__")
+                       and not (here / name).is_symlink()]
+        for name in names:
+            path = here / name
+            if path.is_symlink() or name == receipt_name or name.endswith((".pyc", ".pyo")):
+                continue
+            files[str(path.relative_to(root))] = (
+                hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mode & 0o111
+            )
+    return files
+
+
+def installed_plugins(client, market):
+    if client == "codex":
+        return read_json("codex", "plugin", "list", "--marketplace", market, "--json")["installed"]
+    return read_json("claude", "plugin", "list", "--json")
+
+
+def cache_path(client, plugin):
+    if client == "codex":
+        base = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))) / "plugins/cache"
+        cache = base / plugin["marketplaceName"] / plugin["name"] / plugin["version"]
+    else:
+        base = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))) / "plugins/cache"
+        cache = Path(plugin["installPath"])
+    if cache.is_symlink() or base.resolve() not in cache.resolve().parents:
+        raise ValueError(f"Unexpected plugin cache location: {cache}")
+    return cache
+
+
+def save_receipt(cache, digest):
+    fd, temporary = tempfile.mkstemp(prefix=".mds-rebase-", dir=cache)
+    try:
+        with os.fdopen(fd, "w") as output:
+            json.dump({"catalog_entry": digest}, output)
+        os.replace(temporary, cache / receipt_name)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def refresh_claude_cache(package, cache, expected):
+    # Claude's version check skips both changed files and missing caches when
+    # the version is unchanged. Repair only this local package's cache payload;
+    # retain generated directory symlinks and Python bytecode caches.
+    cache.mkdir(parents=True, exist_ok=True)
+    previous = snapshot(cache)
+    for relative in previous.keys() - expected.keys():
+        (cache / relative).unlink()
+    for relative, digest in expected.items():
+        if previous.get(relative) == digest:
+            continue
+        destination = cache / relative
+        parent = destination.parent.resolve()
+        if parent != cache.resolve() and cache.resolve() not in parent.parents:
+            raise ValueError(f"Cache directory symlink escapes plugin: {destination.parent}")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".mds-rebase-", dir=destination.parent)
+        os.close(fd)
+        try:
+            shutil.copy2(package / relative, temporary)
+            os.replace(temporary, destination)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+
 for client in ("codex", "claude"):
     if not shutil.which(client):
         continue
     try:
+        catalog_path = ".agents/plugins/marketplace.json" if client == "codex" else ".claude-plugin/marketplace.json"
+        catalog = json.loads((project / catalog_path).read_text())
+        market = catalog["name"]
+        entries = {item["name"] + "@" + market: item for item in catalog["plugins"]}
+        installed = installed_plugins(client, market)
+        targets = []
+        for plugin in installed:
+            identity = plugin["pluginId"] if client == "codex" else plugin["id"]
+            if identity not in entries or not plugin["enabled"]:
+                continue
+            if client == "claude" and (plugin["scope"] not in ("user", "project", "local")
+                    or (plugin["scope"] != "user" and Path(plugin["projectPath"]).resolve() != project)):
+                continue
+            entry = entries[identity]
+            relative = entry["source"]["path"] if client == "codex" else entry["source"]
+            package = (project / relative).resolve()
+            if project not in package.parents or not package.is_dir():
+                raise ValueError(f"Invalid local plugin source: {package}")
+            targets.append((identity, plugin, package, entry))
+        if not targets:
+            continue
         if client == "codex":
-            catalog = json.loads((project / ".agents/plugins/marketplace.json").read_text())
-            market = catalog["name"]
-            allowed = {p["name"] + "@" + market for p in catalog["plugins"]}
-            installed = read_json("codex", "plugin", "list", "--marketplace", market, "--json")["installed"]
-            commands = [("codex", "plugin", "add", p["pluginId"]) for p in installed
-                        if p["pluginId"] in allowed and p["enabled"]]
-            if not commands:
-                continue
             sources = read_json("codex", "plugin", "marketplace", "list", "--json")["marketplaces"]
-            source = marketplace(sources, market)
-            if Path(source["root"]).resolve() != project:
+            if Path(marketplace(sources, market)["root"]).resolve() != project:
                 raise ValueError("Codex marketplace points at another checkout")
+            legacy_market = False
         else:
-            catalog = json.loads((project / ".claude-plugin/marketplace.json").read_text())
-            market = catalog["name"]
-            allowed = {p["name"] + "@" + market for p in catalog["plugins"]}
-            installed = read_json("claude", "plugin", "list", "--json")
-            commands = [("claude", "plugin", "update", p["id"], "--scope", p["scope"]) for p in installed
-                        if p["id"] in allowed and p["enabled"]
-                        and p["scope"] in ("user", "project", "local")
-                        and (p["scope"] == "user" or Path(p["projectPath"]).resolve() == project)]
-            if not commands:
-                continue
             sources = read_json("claude", "plugin", "marketplace", "list", "--json")
-            source = marketplace(sources, market)
-            location = Path(source["installLocation"]).resolve()
-            if location == project / ".claude/marketplace":
-                run("claude", "plugin", "marketplace", "add", str(project))
-            elif location != project:
+            location = Path(marketplace(sources, market)["installLocation"]).resolve()
+            legacy_market = location == project / ".claude/marketplace"
+            if not legacy_market and location != project:
                 raise ValueError("Claude marketplace points at another checkout")
-            else:
-                run("claude", "plugin", "marketplace", "update", market)
+        market_ready = False
     except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
         print(f"rebase: {client}: {error}", file=sys.stderr)
         failed = True
         continue
 
-    for args in commands:
+    for identity, plugin, package, entry in targets:
         try:
-            run(*args)
+            cache = cache_path(client, plugin)
+            expected = snapshot(package)
+            digest = hashlib.sha256(json.dumps(entry, sort_keys=True).encode()).hexdigest()
+            receipt = cache / receipt_name
+            if receipt.is_symlink():
+                raise ValueError(f"Unexpected receipt symlink: {receipt}")
+            catalog_changed = receipt.is_file() and json.loads(receipt.read_text())["catalog_entry"] != digest
+            if snapshot(cache) == expected and not catalog_changed and not legacy_market:
+                if not receipt.is_file():
+                    save_receipt(cache, digest)
+                continue
+            if client == "codex":
+                run("codex", "plugin", "add", identity)
+            else:
+                if not market_ready:
+                    if legacy_market:
+                        run("claude", "plugin", "marketplace", "add", str(project))
+                    else:
+                        run("claude", "plugin", "marketplace", "update", market)
+                    market_ready = True
+                run("claude", "plugin", "update", identity, "--scope", plugin["scope"])
+            fresh = [item for item in installed_plugins(client, market)
+                     if (item["pluginId"] if client == "codex" else item["id"]) == identity
+                     and (client == "codex" or (item["scope"] == plugin["scope"]
+                          and (plugin["scope"] == "user" or Path(item["projectPath"]).resolve() == project)))]
+            if len(fresh) != 1:
+                raise ValueError(f"Installed plugin identity changed: {identity}")
+            cache = cache_path(client, fresh[0])
+            if client == "claude" and snapshot(cache) != expected:
+                refresh_claude_cache(package, cache, expected)
+                print(f"rebase: восстановлена локальная копия {identity}")
+            if snapshot(cache) != expected:
+                raise ValueError(f"Plugin cache still differs from source: {identity}")
+            save_receipt(cache, digest)
             updated += 1
-        except (subprocess.CalledProcessError, OSError) as error:
+        except (subprocess.CalledProcessError, OSError, ValueError, KeyError) as error:
             print(f"rebase: {client}: {error}", file=sys.stderr)
             failed = True
 
 if updated:
     print(f"rebase: обновлено плагинов: {updated}. Перезапустите Codex/Claude, чтобы применить изменения.")
+elif not failed:
+    print("rebase: плагины не изменились.")
 if failed:
     print("rebase: Arc успешно обновлён; обновление плагинов завершилось с ошибками.", file=sys.stderr)
     sys.exit(2)
